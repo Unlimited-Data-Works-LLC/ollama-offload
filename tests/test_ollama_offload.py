@@ -1410,6 +1410,31 @@ class TestGpuHousekeeping(OllamaOffloadTestCase):
         with self.assertRaises(urllib.error.URLError):
             self.mod.unload("a:1b", base_url=self.BASE)
 
+    def _hosting(self, ps, tags, caps):
+        """urlopen fake whose /api/show answer depends on the model asked about."""
+        def _urlopen(req, timeout=None):
+            if req.full_url.endswith("/api/show"):
+                name = json.loads(req.data.decode("utf-8"))["model"]
+                body = {"capabilities": caps[name]} if name in caps else {}
+            else:
+                body = {"models": ps if req.full_url.endswith("/api/ps") else tags}
+            return _FakeResponse(json.dumps(body).encode("utf-8"))
+        self.mod.urllib.request.urlopen = _urlopen
+
+    def test_pick_skips_loaded_embedder_whose_name_does_not_say_so(self):
+        self._hosting([{"name": "bge-m3", "size": 9}, {"name": "z:1b", "size": 1}, {"name": "big:70b", "size": 99}],
+                      [], {"bge-m3": ["embedding"], "z:1b": ["completion"], "big:70b": ["completion"]})
+        self.assertEqual(self.mod._discover_model(base_url=self.BASE), "z:1b")
+
+    def test_pick_takes_largest_installed_that_can_chat(self):
+        self._hosting([], [{"name": "s:1b", "size": 1}, {"name": "img:12b", "size": 99}, {"name": "m:8b", "size": 8}],
+                      {"s:1b": ["completion"], "img:12b": ["image"], "m:8b": ["completion", "tools"]})
+        self.assertEqual(self.mod._discover_model(base_url=self.BASE), "m:8b")
+
+    def test_pick_uses_the_name_only_when_no_capability_list(self):
+        self._hosting([{"name": "nomic-embed-text"}, {"name": "a:1b"}], [], {})
+        self.assertEqual(self.mod._discover_model(base_url=self.BASE), "a:1b")
+
     def test_entry_without_name_is_skipped(self):
         self._install({self.BASE + "/api/ps": {"models": [{"size": 1}, {"name": "a:1b"}]}})
         self.assertEqual(self.mod.loaded_models(base_url=self.BASE), ["a:1b"])

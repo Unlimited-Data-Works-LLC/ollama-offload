@@ -347,15 +347,13 @@ function _Discover {
         $modelName = $hint
         if ($modelName) { $Script:DefaultModelSource = 'cfg' }
     }
-    try {
-        if (-not $modelName) {
-            $ps = Invoke-RestMethod -Method Get -Uri "$baseUrl/api/ps" -TimeoutSec 8
-            if ($ps.models -and $ps.models.Count -gt 0) {
-                $modelName = $ps.models[0].name
-                $Script:DefaultModelSource = 'ps'
-            }
+    if (-not $modelName) {
+        $picked = _PickChatModel -BaseUrl $baseUrl
+        if ($picked) {
+            $modelName = $picked.Name
+            $Script:DefaultModelSource = $picked.Source
         }
-    } catch { }   # fall through — will error at /api/show below if truly unreachable
+    }
 
     if (-not $modelName) {
         # F5: nothing chose a model. Match Python: no guess. Stamp the source so the per-call
@@ -460,6 +458,41 @@ function _Discover {
 # host path continues to use `_Discover` (cached module-scope) — these helpers
 # only fire when the ladder in `_InvokeOllamaCallOnce` needs a fresh probe
 # against a resolved per-call base_url.
+function _CanChat {
+    # Twin of Python `_can_chat`: judged by /api/show `capabilities`; the name is consulted only
+    # when the host gives no list (older Ollama, or /api/show failed).
+    param([Parameter(Mandatory)] [string]$BaseUrl, [Parameter(Mandatory)] [string]$Name)
+    try {
+        $show = Invoke-RestMethod -Method Post -Uri "$BaseUrl/api/show" `
+                    -ContentType 'application/json' `
+                    -Body (@{ model = $Name } | ConvertTo-Json) -TimeoutSec 5
+        if ($show.PSObject.Properties.Name -contains 'capabilities' -and $show.capabilities) {
+            return (@($show.capabilities) -contains 'completion')
+        }
+    } catch { }
+    return ($Name -notmatch 'embed')
+}
+
+function _PickChatModel {
+    # First loaded model that can chat, in the order the host lists them; else the largest
+    # installed one that can. $null when the host offers none.
+    param([Parameter(Mandatory)] [string]$BaseUrl)
+    foreach ($source in 'ps', 'tags') {
+        try {
+            $reply = Invoke-RestMethod -Method Get -Uri "$BaseUrl/api/$source" -TimeoutSec 5
+            $models = @($reply.models | Where-Object { $_ -and $_.PSObject.Properties.Name -contains 'name' -and $_.name })
+            if ($source -eq 'tags') {
+                $models = @($models | Sort-Object -Descending -Property `
+                    @{ Expression = { if ($_.PSObject.Properties.Name -contains 'size') { [long]$_.size } else { 0 } } }, name)
+            }
+            foreach ($m in $models) {
+                if (_CanChat -BaseUrl $BaseUrl -Name $m.name) { return @{ Name = $m.name; Source = $source } }
+            }
+        } catch { }
+    }
+    return $null
+}
+
 function _DiscoverModelForHost {
     param([Parameter(Mandatory)] [string]$BaseUrl)
     # Env override wins (parity with `_Discover` above).
@@ -470,24 +503,11 @@ function _DiscoverModelForHost {
         $Script:DefaultModelSource = 'env'
         return $envOverride
     }
-    # PRIMARY: /api/ps — models currently loaded (authoritative "serving now").
-    try {
-        $ps = Invoke-RestMethod -Method Get -Uri "$BaseUrl/api/ps" -TimeoutSec 5
-        if ($ps -and $ps.models -and @($ps.models).Count -gt 0) {
-            $Script:DefaultModelSource = 'ps'
-            return $ps.models[0].name
-        }
-    } catch { }
-    # SECONDARY: /api/tags — all installed models. First-in-list heuristic
-    # (Python picks by size; PS stays with the current /api/ps first-item
-    # heuristic for parity with _Discover's existing behavior).
-    try {
-        $tags = Invoke-RestMethod -Method Get -Uri "$BaseUrl/api/tags" -TimeoutSec 5
-        if ($tags -and $tags.models -and @($tags.models).Count -gt 0) {
-            $Script:DefaultModelSource = 'tags'
-            return $tags.models[0].name
-        }
-    } catch { }
+    $picked = _PickChatModel -BaseUrl $BaseUrl
+    if ($picked) {
+        $Script:DefaultModelSource = $picked.Source
+        return $picked.Name
+    }
     # Everything failed: only a config pin is left.
     $cfg = Get-OllamaConfig
     $cfgPin = $cfg['model']

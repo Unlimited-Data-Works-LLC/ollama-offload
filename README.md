@@ -180,6 +180,11 @@ tier that produces a non-empty value wins; the rest are skipped.
    still works, and a call raises `OllamaUnavailable` without sending a request.
    `status()` / `Get-OllamaStatus` then report `model` as empty with `model_source: hint`.
 
+In tiers 4 and 5 only a model that can chat is picked: its `/api/show` `capabilities` list must
+contain `completion`. The name is consulted (skip names containing `embed`) only when the host
+returns no list. Tier 4 takes the first such loaded model in the host's order; tier 5 takes the
+largest such installed model.
+
 Both versions now follow this order in the same way. Before October 2026, the PowerShell version
 skipped step 3 (a model named in the config) for the default host and used the discovered model
 instead. If you use the PowerShell version and your config names a `model`, it now uses that

@@ -441,12 +441,33 @@ def unload(model: str, *, base_url: str | None = None, timeout: float = 60) -> N
         resp.read()
 
 
+def _can_chat(base: str, name: str) -> bool:
+    """True when ``name`` can serve /api/chat, judged by the /api/show ``capabilities`` list.
+
+    Only when the host gives no list (older Ollama, or /api/show failed) is the name consulted.
+    """
+    try:
+        req = urllib.request.Request(
+            base + "/api/show",
+            data=json.dumps({"model": name}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            caps = json.loads(resp.read().decode("utf-8")).get("capabilities")
+        if caps:
+            return "completion" in caps
+    except Exception:
+        pass
+    return "embed" not in name.lower()
+
+
 def _discover_model(*, base_url: str | None = None) -> str | None:
     """Learn the primary chat model DYNAMICALLY from the host at runtime.
 
     Strategy: /api/ps first (models currently loaded in RAM — the authoritative "what's
-    actually serving right now"); if empty, /api/tags (all installed models). Filter out
-    embedding models; prefer the largest by parameter count / size. OLLAMA_OFFLOAD_MODEL env
+    actually serving right now"); if empty, /api/tags (all installed models). Only a model
+    that can chat (see ``_can_chat``) is eligible: the first such loaded model in the order the
+    host lists them, else the largest such installed one. OLLAMA_OFFLOAD_MODEL env
     override wins if set (for ops override or CI pinning). Returns None when neither the host
     nor the config names a model: the module never guesses one, and the call raises instead.
 
@@ -464,16 +485,11 @@ def _discover_model(*, base_url: str | None = None) -> str | None:
         _DEFAULT_MODEL_SOURCE = "env"
         return override
 
-    def _pick_best(models: list[dict]) -> str | None:
-        # models = [{"name": "qwen3:8b", "size": ...}, ...] from /api/tags or /api/ps
-        chat = [m for m in models if "embedding" not in m.get("name", "").lower()]
-        if not chat:
-            return None
-        # Prefer largest by 'size' if present (bytes on disk / in-RAM), else name-sort as fallback
-        chat_with_size = [m for m in chat if isinstance(m.get("size"), (int, float))]
-        if chat_with_size:
-            return max(chat_with_size, key=lambda m: m["size"])["name"]
-        return sorted(m["name"] for m in chat)[-1]  # lexicographic — later versions sort higher
+    def _pick(base: str, endpoint: str, models: list[dict]) -> str | None:
+        named = [m for m in models if m.get("name")]
+        if endpoint == "/api/tags":
+            named.sort(key=lambda m: (m.get("size") or 0, m["name"]), reverse=True)
+        return next((m["name"] for m in named if _can_chat(base, m["name"])), None)
 
     base = base_url if base_url is not None else _api_base()
     for endpoint in ("/api/ps", "/api/tags"):
@@ -483,7 +499,7 @@ def _discover_model(*, base_url: str | None = None) -> str | None:
         except Exception:
             continue
         models = payload.get("models") or []
-        picked = _pick_best(models)
+        picked = _pick(base, endpoint, models)
         if picked:
             _DEFAULT_MODEL_SOURCE = "ps" if endpoint == "/api/ps" else "tags"
             return picked

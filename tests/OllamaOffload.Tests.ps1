@@ -419,6 +419,53 @@ Describe 'OllamaOffload' {
 
     Context 'no model name is built in' {
 
+        It 'picks the largest installed model that can chat' {
+            Mock -ModuleName OllamaOffload Invoke-RestMethod {
+                if ($Uri -like '*/api/ps')   { return ('{"models":[]}' | ConvertFrom-Json) }
+                if ($Uri -like '*/api/tags') { return ('{"models":[{"name":"s:1b","size":1},{"name":"img:12b","size":99},{"name":"m:8b","size":8}]}' | ConvertFrom-Json) }
+                if ($Uri -like '*/api/show') {
+                    $caps = '{"s:1b":["completion"],"img:12b":["image"],"m:8b":["completion","tools"]}' | ConvertFrom-Json -AsHashtable
+                    $n = ($Body | ConvertFrom-Json).model
+                    if ($caps.ContainsKey($n)) { return [pscustomobject]@{ capabilities = @($caps[$n]) } }
+                    return [pscustomobject]@{ parameters = '' }
+                }
+                throw "no fixture for $Uri"
+            }
+            InModuleScope OllamaOffload { _DiscoverModelForHost -BaseUrl 'http://test.invalid:11434' } | Should -Be 'm:8b'
+        }
+
+        It 'uses the name only when there is no capability list' {
+            Mock -ModuleName OllamaOffload Invoke-RestMethod {
+                if ($Uri -like '*/api/ps')   { return ('{"models":[{"name":"nomic-embed-text"},{"name":"a:1b"}]}' | ConvertFrom-Json) }
+                if ($Uri -like '*/api/tags') { return ('{"models":[]}' | ConvertFrom-Json) }
+                if ($Uri -like '*/api/show') {
+                    $caps = '{}' | ConvertFrom-Json -AsHashtable
+                    $n = ($Body | ConvertFrom-Json).model
+                    if ($caps.ContainsKey($n)) { return [pscustomobject]@{ capabilities = @($caps[$n]) } }
+                    return [pscustomobject]@{ parameters = '' }
+                }
+                throw "no fixture for $Uri"
+            }
+            InModuleScope OllamaOffload { _DiscoverModelForHost -BaseUrl 'http://test.invalid:11434' } | Should -Be 'a:1b'
+        }
+
+        It 'picks by capabilities: a loaded embedder with an innocent name is skipped' {
+            $script:Sent = [System.Collections.ArrayList]::new()
+            Mock -ModuleName OllamaOffload Invoke-RestMethod {
+                if ($Uri -like '*/api/version') { return @{ version = '0.12.0' } }
+                if ($Uri -like '*/api/ps')   { return ('{"models":[{"name":"bge-m3"},{"name":"z:1b"}]}' | ConvertFrom-Json) }
+                if ($Uri -like '*/api/show') {
+                    $cap = if (($Body | ConvertFrom-Json).PSObject.Properties.Value -contains 'bge-m3') { 'embedding' } else { 'completion' }
+                    return [pscustomobject]@{ parameters = "num_ctx 2048"; capabilities = @($cap) }
+                }
+                if ($Uri -like '*/api/chat') { [void]$script:Sent.Add(($Body | ConvertFrom-Json -AsHashtable)); return (New-ChatResponse -Content '{"ok":true}') }
+                throw "no fixture for $Uri"
+            }
+            InModuleScope OllamaOffload { (Get-OllamaConfig).Remove('model'); $Script:ActiveHost = $null; $Script:Discovered = $null }
+            Invoke-OllamaCall -TaskPrompt 'go' -Schema @{ type = 'object'; properties = @{ ok = @{ type = 'boolean' } }; required = @('ok') } | Out-Null
+            $script:Sent[-1].model | Should -Be 'z:1b'
+        }
+
         It 'host up, nothing loaded, no pin: the first call sends what the host lists' {
             $script:Sent = [System.Collections.ArrayList]::new()
             Mock -ModuleName OllamaOffload Invoke-RestMethod {
