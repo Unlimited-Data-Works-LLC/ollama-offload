@@ -306,7 +306,7 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
       1. ``importlib.reload`` runs ``_discover_model()`` at IMPORT — before any
          per-test urlopen patch is installed. Without patching first, the
          module's import-time discovery hits real urllib, resolves against a
-         phony host (DNS fails), and falls back to ``_DEFAULT_MODEL_HINT``. If
+         phony host (DNS fails), and falls back to the old built-in name. If
          the fixture /api/ps happens to name the SAME string as the hint, the
          test passes via the hint — the exact coincidence it claims to exclude.
       2. Test order was also part of the leak: a sibling test's un-restored
@@ -314,12 +314,12 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
          ``TestFaultSeparation`` right before this class made the test FAIL,
          proving the pass was leak-dependent.
     Fix: install urlopen on ``urllib.request`` BEFORE the reload, AND pick a
-    ``/api/ps`` model name that is NOT equal to ``_DEFAULT_MODEL_HINT`` so a
+    ``/api/ps`` model name that is NOT equal to the old built-in name so a
     hint firing cannot masquerade as a discovery hit.
     """
 
     # Deliberately not ``qwen3:8b`` or ``qwen3.6:35b`` (those are, respectively,
-    # the pre-3987814 and post-3987814 values of ``_DEFAULT_MODEL_HINT`` — any
+    # the pre-3987814 and post-3987814 values of the old built-in name — any
     # hint fall-through would coincide with one of them and pass the assertion
     # by accident). ``phony-model:test`` cannot possibly equal the hint.
     NONCOINCIDENT_MODEL = "phony-model:test"
@@ -364,7 +364,7 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
     def test_discovered_reaches_wire_when_config_omits_model(self):
         """No config pin: /api/ps says phony-model:test; body must send it.
 
-        With the fixture pulled apart from ``_DEFAULT_MODEL_HINT``, only a
+        With the fixture pulled apart from the old built-in name, only a
         genuine discovery hit can satisfy the assertion — a hint fall-through
         would send ``qwen3.6:35b`` and fail.
         """
@@ -415,7 +415,8 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
             "/api/show": SHOW,
             "/api/chat": _chat_response(json.dumps({"ok": True})),
         }
-        urllib.request.urlopen = _routed_urlopen(discovery_dead)
+        sent: list = []
+        urllib.request.urlopen = _routed_urlopen(discovery_dead, record=sent)
         import ollama_offload
         mod = importlib.reload(ollama_offload)
         # Confirm the hint fired at import.
@@ -424,6 +425,7 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
         # hint to any host.
         with self.assertRaises(mod.OllamaCallError) as ctx:
             mod.call_ollama("go", schema=SCHEMA)
+        self.assertEqual([b for b in sent if "messages" in b], [], "no chat request without a model")
         self.assertIn("found no model", str(ctx.exception),
                       "the error must name the discovery-fallback so an "
                       "operator can act on it, not surface as a generic call "
@@ -1122,7 +1124,7 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
     def test_probe_ollama_reports_reachability_separately_when_source_is_hint(self):
         """DA-round4 (E): `probe_ollama()` compared `DEFAULT_MODEL in models`
         without considering that `DEFAULT_MODEL` may be
-        `_DEFAULT_MODEL_HINT` (import fell through because the primary was
+        the old built-in name (import fell through because the primary was
         down at import). A reachable host that never served the hint model
         was reported as "reachable but <hint> missing" — a false negative
         for reachability. Fix: when `_DEFAULT_MODEL_SOURCE == 'hint'` at
@@ -1314,7 +1316,7 @@ class TestDeadHostAtImport(OllamaOffloadTestCase):
 
 class TestStatusHasNoSideEffects(OllamaOffloadTestCase):
     """status() on the hint path re-discovered and left _DEFAULT_MODEL_SOURCE = "ps" while
-    DEFAULT_MODEL stayed the hint, so the NEXT call skipped its recovery and sent the hardcoded hint to the host."""
+    DEFAULT_MODEL stayed the hint, so the NEXT call skipped its recovery and sent a guessed name to the host."""
 
     def test_status_then_call_sends_what_status_reported(self):
         sent = []

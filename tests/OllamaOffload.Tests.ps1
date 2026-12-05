@@ -417,6 +417,37 @@ Describe 'OllamaOffload' {
         }
     }
 
+    Context 'no model name is built in' {
+
+        It 'host up, nothing loaded, no pin: the first call sends what the host lists' {
+            $script:Sent = [System.Collections.ArrayList]::new()
+            Mock -ModuleName OllamaOffload Invoke-RestMethod {
+                if ($Uri -like '*/api/version') { return @{ version = '0.12.0' } }
+                if ($Uri -like '*/api/ps')   { return ('{"models":[]}' | ConvertFrom-Json) }
+                if ($Uri -like '*/api/tags') { return ('{"models":[{"name":"a:1b"}]}' | ConvertFrom-Json) }
+                if ($Uri -like '*/api/show') { return [pscustomobject]@{ parameters = "num_ctx 2048" } }
+                if ($Uri -like '*/api/chat') { [void]$script:Sent.Add(($Body | ConvertFrom-Json -AsHashtable)); return (New-ChatResponse -Content '{"ok":true}') }
+                throw "no fixture for $Uri"
+            }
+            InModuleScope OllamaOffload { (Get-OllamaConfig).Remove('model'); $Script:ActiveHost = $null; $Script:Discovered = $null }
+            Invoke-OllamaCall -TaskPrompt 'go' -Schema @{ type = 'object'; properties = @{ ok = @{ type = 'boolean' } }; required = @('ok') } | Out-Null
+            $script:Sent[-1].model | Should -Be 'a:1b'
+            $script:Sent[-1].options.num_ctx | Should -Be 2048
+        }
+
+        It 'everything down, no pin: the call is unavailable and no chat request is sent' {
+            $script:Sent = [System.Collections.ArrayList]::new()
+            Mock -ModuleName OllamaOffload Invoke-RestMethod {
+                if ($Uri -like '*/api/chat') { [void]$script:Sent.Add($Uri) }
+                throw "down: $Uri"
+            }
+            InModuleScope OllamaOffload { (Get-OllamaConfig).Remove('model'); $Script:ActiveHost = $null; $Script:Discovered = $null }
+            { Invoke-OllamaCall -TaskPrompt 'go' -Schema @{ type = 'object' } } | Should -Throw '*model discovery*'
+            $script:Sent.Count | Should -Be 0
+            (Get-OllamaStatus).model | Should -BeNullOrEmpty -Because 'no model name is built in'
+        }
+    }
+
     Context 'Get-OllamaStatus has no side effects' {
 
         It 'status on the hint path, then a call: the wire carries what status reported' {
@@ -660,7 +691,7 @@ Describe 'OllamaOffload' {
             $script:Sent = [System.Collections.ArrayList]::new()
             InModuleScope OllamaOffload {
                 # Prime the module cache with the hint-era shape: Model
-                # is the hardcoded hint, ContextTokens is the /api/show
+                # is unset, ContextTokens is the /api/show
                 # architectural value (262144), source stamped 'hint' so
                 # the F5 branch fires on the next call.
                 $Script:Discovered = @{
@@ -721,7 +752,7 @@ Describe 'OllamaOffload' {
             $script:Sent = [System.Collections.ArrayList]::new()
             InModuleScope OllamaOffload {
                 # Prime the cache with the hint-era shape so the F5 branch
-                # fires on the next call — Model = hardcoded hint,
+                # fires on the next call — Model = unset,
                 # ContextTokens = the /api/show architectural 262144.
                 $Script:Discovered = @{
                     Model = $null

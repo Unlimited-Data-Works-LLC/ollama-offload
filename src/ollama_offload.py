@@ -949,7 +949,7 @@ def _call_ollama_once(
     elif _DEFAULT_MODEL_SOURCE == "hint" or DEFAULT_MODEL is None:
         # DEFAULT_MODEL can stay None while the source has moved on (a probe of another host, or a
         # skipped refresh below), so test both.
-        # F5: import-time discovery fell back to the hardcoded hint (primary
+        # F5: import-time discovery found no model (primary
         # host was DOWN at import). Do NOT ship that hint to a REACHABLE host
         # that was never asked — a homelab-specific model name (`qwen3.6:35b`)
         # sent to a host that doesn't serve it becomes a 4xx, three retries,

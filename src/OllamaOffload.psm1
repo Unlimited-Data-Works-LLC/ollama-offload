@@ -912,7 +912,7 @@ function _InvokeOllamaCallOnce {
             $effectiveModel = _HostPin $callHost
         } elseif ($Script:DefaultModelSource -eq 'hint' -or -not $d.Model) {
             # F5: active-host import-time discovery fell back to the
-            # hardcoded hint. Retry against the resolved base before shipping
+            # no model. Retry against the resolved base before shipping
             # a probably-wrong homelab name. Parity note: the Python twin
             # raises OllamaCallError when the retry ALSO returns 'hint'; the
             # bug-compat mirror follows Python's current behavior — a fix
