@@ -55,15 +55,6 @@ _CONFIG_PATH = Path(
 )
 _CONFIG_SCHEMA_PATH = Path(__file__).parent / "ollama_offload_config.schema.json"
 
-# Used only when runtime discovery in `_discover_model` cannot reach ANY
-# endpoint (both /api/ps and /api/tags failed) AND neither the resolved host
-# entry nor the config's top-level `model` names one. When either the host
-# entry or the top-level config OMITS `model`, `_resolve_active_host` returns
-# None for the model field so `_call_ollama_once` falls through to
-# `DEFAULT_MODEL` (the runtime-discovered value). See :163/:189/:230.
-_DEFAULT_MODEL_HINT = "qwen3.6:35b"
-
-
 # ---------------------------------------------------------------------------
 # Multi-host resolution. The config carries a `hosts.<name>` map and a
 # `default_host`. OLLAMA_OFFLOAD_HOST selects an entry for this invocation,
@@ -169,7 +160,7 @@ def _resolve_active_host() -> dict:
             # None (config OMITS `model`) preserved through so
             # `_call_ollama_once` falls through to DEFAULT_MODEL (the runtime-
             # discovered value from `_discover_model`). Prior shape
-            # `_CFG.get("model") or _DEFAULT_MODEL_HINT` shadowed the
+            # `_CFG.get("model") or <hardcoded name>` shadowed the
             # discovered model on every env-URL call — the wire body kept
             # whatever the config pinned, contradicting the module's own
             # contract at :12 and README:46-47 (and dropping README:136's
@@ -203,7 +194,7 @@ def _resolve_active_host() -> dict:
         # Preserve None (both entry and config OMIT `model`) through so
         # `_call_ollama_once` falls through to DEFAULT_MODEL — the runtime-
         # discovered value from `_discover_model`. Prior shape shadowed the
-        # discovered model with `_DEFAULT_MODEL_HINT` on every call; see
+        # discovered model with a hardcoded name on every call; see
         # :163 for the same root cause and the module's own contract at :12.
         "model": entry.get("model") or _CFG.get("model"),
         "context_tokens_fallback": (
@@ -450,14 +441,14 @@ def unload(model: str, *, base_url: str | None = None, timeout: float = 60) -> N
         resp.read()
 
 
-def _discover_model(*, base_url: str | None = None) -> str:
+def _discover_model(*, base_url: str | None = None) -> str | None:
     """Learn the primary chat model DYNAMICALLY from the host at runtime.
 
     Strategy: /api/ps first (models currently loaded in RAM — the authoritative "what's
     actually serving right now"); if empty, /api/tags (all installed models). Filter out
     embedding models; prefer the largest by parameter count / size. OLLAMA_OFFLOAD_MODEL env
-    override wins if set (for ops override or CI pinning). Fail-open to the last-known
-    default if the API is unreachable — the actual call will error clearly later.
+    override wins if set (for ops override or CI pinning). Returns None when neither the host
+    nor the config names a model: the module never guesses one, and the call raises instead.
 
     ``base_url`` overrides the probe target — pass the resolved per-call base
     when a runtime caller has selected a non-active host (via ``call_ollama(host=…)``
@@ -497,9 +488,7 @@ def _discover_model(*, base_url: str | None = None) -> str:
             _DEFAULT_MODEL_SOURCE = "ps" if endpoint == "/api/ps" else "tags"
             return picked
 
-    # Everything failed — return a config-file value or a last-resort literal so the actual
-    # call still has a name to send. It'll error explicitly if that name isn't installed.
-    # Also mark the module-level source flag: consumers can force a rediscovery at first call
+    # Everything failed — only a config-file value is left. Mark the module-level source flag: consumers can force a rediscovery at first call
     # instead of shipping a stale hint to a REACHABLE per-call host that was never asked
     # (F5 in the 2026-09-26 DA-Fable review of 3987814).
     cfg_pin = _CFG.get("model")
@@ -507,7 +496,7 @@ def _discover_model(*, base_url: str | None = None) -> str:
         _DEFAULT_MODEL_SOURCE = "cfg"
         return cfg_pin
     _DEFAULT_MODEL_SOURCE = "hint"
-    return _DEFAULT_MODEL_HINT
+    return None
 
 
 # Source of DEFAULT_MODEL, set by _discover_model. Values:
@@ -515,10 +504,10 @@ def _discover_model(*, base_url: str | None = None) -> str:
 #   "ps"  — /api/ps returned a model on the module-active host
 #   "tags"— /api/tags returned a model
 #   "cfg" — top-level `_CFG["model"]` was set and discovery failed
-#   "hint"— everything failed; the hardcoded _DEFAULT_MODEL_HINT was used
+#   "hint"— everything failed; no model is known (DEFAULT_MODEL is None). Token kept for status() callers.
 # The wire-body resolution below forces a fresh discovery against the per-call
-# host whenever this is "hint", so a REACHABLE failover/override host does not
-# receive the import-time hint's homelab-specific name.
+# host whenever this is "hint", so a REACHABLE failover/override host is asked
+# what it serves.
 _DEFAULT_MODEL_SOURCE: str = "unknown"
 
 
@@ -537,6 +526,8 @@ def _probe_context_tokens_strict(model: str, *, base_url: str | None = None) -> 
     wraps this and applies the fallback for callers that still want an int.
     """
     override = os.environ.get("OLLAMA_OFFLOAD_CONTEXT_TOKENS")
+    if not model and not override:
+        return None  # no model known: nothing to ask the host about
     if override:
         try:
             return int(override)
@@ -881,6 +872,7 @@ def _call_ollama_once(
     through cascading timeouts. The public ``call_ollama`` catches that
     ``OllamaUnavailable`` and tries the next failover host.
     """
+    global DEFAULT_MODEL, DEFAULT_CONTEXT_TOKENS  # refreshed after a startup-miss rediscovery
     global _consecutive_fails
 
     # per-call host override. When set, resolve the
@@ -936,10 +928,10 @@ def _call_ollama_once(
         # exactly the failure the 3987814 follow-up (3) named.
         _effective_model = _discover_model(base_url=_call_base)
         # DA-round2 (ii): F3 hint-guard. cfdcff9 restored this branch but
-        # left it fail-open: _discover_model returns _DEFAULT_MODEL_HINT if
+        # left it fail-open: _discover_model returns None if
         # both /api/ps and /api/tags throw on the secondary too. The F5
-        # elif below never fires (F3 already matched), so the hint would
-        # ship. Mirror the F5 guard: if source is "hint" after this probe,
+        # elif below never fires (F3 already matched), so no model would
+        # be sent. Mirror the F5 guard: if source is "hint" after this probe,
         # the reachable secondary could not answer — treat as unavailable
         # so the failover orchestrator (fix iv) walks to the next host.
         if _DEFAULT_MODEL_SOURCE == "hint":
@@ -949,12 +941,14 @@ def _call_ollama_once(
                 _set_cooldown_for(_call_host["name"], "unreachable during model discovery")
                 raise OllamaUnavailable(f"Ollama unreachable at {_call_base} (model discovery); per-host cooldown engaged")
             raise OllamaUnavailable(
-                f"model discovery fell back to _DEFAULT_MODEL_HINT for host="
+                f"model discovery found no model for host="
                 f"{_call_host['name']} at {_call_base}. Set OLLAMA_OFFLOAD_MODEL, "
                 f"add `model` to the host entry, or ensure /api/ps + /api/tags "
                 f"answer with an installed model before calling."
             )
-    elif _DEFAULT_MODEL_SOURCE == "hint":
+    elif _DEFAULT_MODEL_SOURCE == "hint" or DEFAULT_MODEL is None:
+        # DEFAULT_MODEL can stay None while the source has moved on (a probe of another host, or a
+        # skipped refresh below), so test both.
         # F5: import-time discovery fell back to the hardcoded hint (primary
         # host was DOWN at import). Do NOT ship that hint to a REACHABLE host
         # that was never asked — a homelab-specific model name (`qwen3.6:35b`)
@@ -975,7 +969,7 @@ def _call_ollama_once(
                 _set_cooldown_for(_call_host["name"], "unreachable during model discovery")
                 raise OllamaUnavailable(f"Ollama unreachable at {_call_base} (model discovery); per-host cooldown engaged")
             raise OllamaUnavailable(
-                f"model discovery fell back to _DEFAULT_MODEL_HINT for host="
+                f"model discovery found no model for host="
                 f"{_call_host['name']} at {_call_base}. Set OLLAMA_OFFLOAD_MODEL, "
                 f"add `model` to the host entry, or ensure /api/ps + /api/tags "
                 f"answer with an installed model before calling."
@@ -1033,7 +1027,6 @@ def _call_ollama_once(
         # A forfeited advance is cheaper than a corrupted global; the
         # next call re-attempts recovery cleanly. F5 is a rare, slow
         # path — the trade-off is intentional.
-        global DEFAULT_MODEL, DEFAULT_CONTEXT_TOKENS
         with _F5_REFRESH_LOCK:
             _new_ctx = _probe_context_tokens_strict(
                 _effective_model, base_url=_call_base
@@ -1591,28 +1584,17 @@ def ollama_healthcheck(*, timeout_s: int = 4) -> list[dict]:
 def probe_ollama() -> tuple[bool, str]:
     """Quick reachability probe: returns (ok, message). URL derived from OLLAMA_OFFLOAD_URL.
 
-    DA-round4 (E): when ``_DEFAULT_MODEL_SOURCE == "hint"`` at probe time, the
-    module ``DEFAULT_MODEL`` is the import-time hardcoded fallback (primary was
-    down at import) — NOT a fact discovered on THIS host. Comparing that hint
-    to the reachable target's model list reports a healthy host as
-    "model missing" by construction whenever the hint disagrees with what the
-    host actually serves (e.g. a fresh probe against an override host that
-    happens to be up, or a non-homelab host serving a different lineup).
-    Split reachability from model-availability in that case: the host is
-    reachable, and model presence is UNKNOWN because the hint is not a
-    per-host truth. Once F5 recovery flips the source away from ``"hint"``
-    (or if the source was never ``"hint"``), the original comparison holds.
+    With no DEFAULT_MODEL (discovery found none at import), reachability is reported alone.
     """
     tags_url = OLLAMA_OFFLOAD_URL.rsplit("/api/", 1)[0] + "/api/tags"
     try:
         with urllib.request.urlopen(urllib.request.Request(tags_url), timeout=5) as resp:
             models = [m["name"] for m in json.loads(resp.read()).get("models", [])]
-        if _DEFAULT_MODEL_SOURCE == "hint":
+        if DEFAULT_MODEL is None:
             return True, (
                 f"Ollama reachable at {tags_url} ({len(models)} models); "
-                f"module DEFAULT_MODEL is _DEFAULT_MODEL_HINT (import-time "
-                f"fallback, primary was down at import) — NOT compared to "
-                f"the host's model list. found: {models}"
+                f"no default model is known (import-time discovery found none, "
+                f"hint path) — nothing compared to the host's model list. found: {models}"
             )
         if DEFAULT_MODEL in models:
             return True, f"Ollama reachable at {tags_url}; {DEFAULT_MODEL} present ({len(models)} models)"
@@ -1649,10 +1631,10 @@ def status() -> dict:
         model, source = env_model, "env"
     elif _ACTIVE_HOST.get("model"):
         model, source = _ACTIVE_HOST["model"], "cfg"
-    elif _DEFAULT_MODEL_SOURCE == "hint":
-        # A call re-discovers when startup discovery fell back to the hint, before sending; report what IT would find. WITHOUT side
+    elif _DEFAULT_MODEL_SOURCE == "hint" or DEFAULT_MODEL is None:
+        # A call re-discovers when startup discovery found no model, before sending; report what IT would find. WITHOUT side
         # effects: _discover_model writes the module-level source, and leaving it "ps" while DEFAULT_MODEL is
-        # still the hint made the NEXT call skip that recovery and send the hint. Probe, read, restore.
+        # still unset would misreport it. Probe, read, restore.
         _saved_source = _DEFAULT_MODEL_SOURCE
         try:
             model = _discover_model(base_url=base)

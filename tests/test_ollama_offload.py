@@ -424,7 +424,7 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
         # hint to any host.
         with self.assertRaises(mod.OllamaCallError) as ctx:
             mod.call_ollama("go", schema=SCHEMA)
-        self.assertIn("_DEFAULT_MODEL_HINT", str(ctx.exception),
+        self.assertIn("found no model", str(ctx.exception),
                       "the error must name the discovery-fallback so an "
                       "operator can act on it, not surface as a generic call "
                       "failure")
@@ -482,8 +482,8 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
         self.assertEqual(mod._DEFAULT_MODEL_SOURCE, "hint",
                          "precondition: import-time discovery must have hit "
                          "the hint fallback")
-        self.assertEqual(mod.DEFAULT_MODEL, mod._DEFAULT_MODEL_HINT,
-                         "precondition: module DEFAULT_MODEL holds the hint")
+        self.assertIsNone(mod.DEFAULT_MODEL,
+                          "nothing named a model: the module must not guess one")
         # Primary recovers between import and call: swap routes to healthy.
         sent: list = []
         mod.urllib.request.urlopen = _routed_urlopen(
@@ -504,8 +504,23 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
         self.assertEqual(chat2["model"], self.NONCOINCIDENT_MODEL,
                          "call 2 must ALSO ship the recovered model — proves "
                          "DEFAULT_MODEL was refreshed on F5 retry success")
-        self.assertNotEqual(chat2["model"], mod._DEFAULT_MODEL_HINT,
-                            "call 2 must NOT ship the sticky hint")
+
+    def test_unset_default_rediscovers_even_after_source_moved_on(self):
+        """A probe of another host can move the source off "hint" while DEFAULT_MODEL is still
+        None; the next active-host call must rediscover, never send a null model."""
+        import urllib.request
+        urllib.request.urlopen = _routed_urlopen(self._canned(self.NONCOINCIDENT_MODEL))
+        import ollama_offload
+        mod = importlib.reload(ollama_offload)
+        mod._CFG.pop("model", None)
+        mod._ACTIVE_HOST["model"] = None
+        mod.DEFAULT_MODEL = None
+        mod._DEFAULT_MODEL_SOURCE = "ps"
+        sent: list = []
+        mod.urllib.request.urlopen = _routed_urlopen(
+            self._canned(self.NONCOINCIDENT_MODEL), record=sent)
+        mod.call_ollama("go", schema=SCHEMA)
+        self.assertEqual([b for b in sent if "messages" in b][-1]["model"], self.NONCOINCIDENT_MODEL)
 
     def test_whitespace_only_env_falls_through_to_config_pin(self):
         """DA-round3 (B) + DA-round4 (C): whitespace-only OLLAMA_OFFLOAD_MODEL
@@ -608,10 +623,8 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
         mod = importlib.reload(ollama_offload)
         self.assertEqual(mod._DEFAULT_MODEL_SOURCE, "hint",
                          "precondition: import-time discovery hit the hint")
-        self.assertEqual(mod.DEFAULT_CONTEXT_TOKENS, 262144,
-                         "precondition: import-time context is the "
-                         "architectural /api/show value -- WRONG for the "
-                         "recovered model's actual loaded num_ctx")
+        # With no model known at import nothing is asked, so prime a stale window to refresh or keep.
+        mod.DEFAULT_CONTEXT_TOKENS = 262144
         # Primary recovers between import and call: /api/ps returns
         # phony-model:test @ context_length=8192. The recovered model's
         # runtime context (8192) MUST reach the wire on BOTH calls, not
@@ -695,9 +708,8 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
         mod = importlib.reload(ollama_offload)
         self.assertEqual(mod._DEFAULT_MODEL_SOURCE, "hint",
                          "precondition: import hit the hint fallback")
-        self.assertEqual(mod.DEFAULT_CONTEXT_TOKENS, 262144,
-                         "precondition: import-time context is the "
-                         "architectural /api/show value")
+        # With no model known at import nothing is asked, so prime a stale window to refresh or keep.
+        mod.DEFAULT_CONTEXT_TOKENS = 262144
         # Recovery: /api/tags names the real model so _discover_model
         # succeeds; /api/ps returns EMPTY (model not loaded yet) and
         # /api/show throws — the strict context probe must return None
@@ -767,7 +779,9 @@ class TestNonCoincidentModelDiscovery(unittest.TestCase):
         urllib.request.urlopen = _routed_urlopen(discovery_dead)
         import ollama_offload
         mod = importlib.reload(ollama_offload)
-        # Point 1: post-import — hint-era 262144 from SHOW.
+        # With no model known at import nothing is asked, so prime a stale window to refresh or keep.
+        mod.DEFAULT_CONTEXT_TOKENS = 262144
+        # Point 1: post-import, the primed stale window.
         cb_import = mod.context_bytes(0.5)
         self.assertEqual(cb_import, int(262144 * 0.5 * 4),
                          "point 1: post-import context_bytes reflects the "
@@ -1310,7 +1324,7 @@ class TestStatusHasNoSideEffects(OllamaOffloadTestCase):
         # The import-time state of a pin-less config whose host was down at import, now back.
         self.mod._CFG.pop("model", None)
         self.mod._ACTIVE_HOST["model"] = None
-        self.mod.DEFAULT_MODEL = self.mod._DEFAULT_MODEL_HINT
+        self.mod.DEFAULT_MODEL = None
         self.mod._DEFAULT_MODEL_SOURCE = "hint"
         st = self.mod.status()
         self.assertEqual(st["model"], "a:1b")

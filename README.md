@@ -176,11 +176,9 @@ tier that produces a non-empty value wins; the rest are skipped.
    via `_discover_model(base_url=<target>)`. This is per-host: a `-HostName` override or a
    failover probes that host, not the module-active one.
 5. **`/api/tags` on the target host** — same discovery helper, if `/api/ps` returned nothing.
-6. **`_DEFAULT_MODEL_HINT`** (`qwen3.6:35b`) — **bootstrap only**. This tier fires only at
-   *import time* when the primary host is unreachable, so a caller can still construct the
-   module without a live Ollama. It **never ships to the wire on a reachable host**: the F5
-   guard in `_call_ollama_once` raises `OllamaUnavailable` rather than send a hint to a host
-   that answered a probe with no models.
+6. **Nothing.** No model name is built into the module. If the steps above find none, importing
+   still works, and a call raises `OllamaUnavailable` without sending a request.
+   `status()` / `Get-OllamaStatus` then report `model` as empty with `model_source: hint`.
 
 Both versions now follow this order in the same way. Before October 2026, the PowerShell version
 skipped step 3 (a model named in the config) for the default host and used the discovered model
@@ -189,10 +187,10 @@ model, as the Python version always has.
 
 ### Recovery after a bootstrap-time miss (F5)
 
-If the primary host was down at import (tier 6 fired and `_DEFAULT_MODEL_SOURCE == "hint"`), a
+If the primary host was down at import and nothing named a model (`_DEFAULT_MODEL_SOURCE == "hint"`), a
 later call that finds the primary back up **rewrites the module-globals**: `DEFAULT_MODEL` and
 `DEFAULT_CONTEXT_TOKENS` are refreshed atomically from the retry's live probe, so every
-subsequent call sees the recovered state and not the import-time hint. Without the paired
+subsequent call sees the recovered state. Without the paired
 context-tokens refresh, the `num_ctx` shortcut on the fast path would ship stale import-time
 tokens against the newly-discovered model — the `872de70` fix closes that gap.
 

@@ -406,7 +406,7 @@ Describe 'OllamaOffload' {
         It 'status on the hint path reports what the call would rediscover, not the hint' {
             InModuleScope OllamaOffload {
                 (Get-OllamaConfig)['hosts']['f'].Remove('model')
-                $Script:Discovered = @{ Model = $Script:DefaultModelHint; ContextTokens = 8192; KeepAlive = '5m'; BaseUrl = 'http://test.invalid:11434' }
+                $Script:Discovered = @{ Model = $null; ContextTokens = 8192; KeepAlive = '5m'; BaseUrl = 'http://test.invalid:11434' }
                 $Script:DefaultModelSource = 'hint'
                 # A pinned host never reaches the startup-miss recovery path (the pin outranks discovery): drop the pin.
                 (Get-OllamaConfig).Remove('model'); $Script:ActiveHost = $null
@@ -431,7 +431,7 @@ Describe 'OllamaOffload' {
             }
             InModuleScope OllamaOffload {
                 (Get-OllamaConfig).Remove('model'); $Script:ActiveHost = $null
-                $Script:Discovered = @{ Model = $Script:DefaultModelHint; ContextTokens = 8192; KeepAlive = '5m'; BaseUrl = 'http://test.invalid:11434' }
+                $Script:Discovered = @{ Model = $null; ContextTokens = 8192; KeepAlive = '5m'; BaseUrl = 'http://test.invalid:11434' }
                 $Script:DefaultModelSource = 'hint'
             }
             $st = Get-OllamaStatus
@@ -664,7 +664,7 @@ Describe 'OllamaOffload' {
                 # architectural value (262144), source stamped 'hint' so
                 # the F5 branch fires on the next call.
                 $Script:Discovered = @{
-                    Model = $Script:DefaultModelHint
+                    Model = $null
                     ContextTokens = 262144
                     KeepAlive = '5m'
                     BaseUrl = 'http://test.invalid:11434'
@@ -724,7 +724,7 @@ Describe 'OllamaOffload' {
                 # fires on the next call — Model = hardcoded hint,
                 # ContextTokens = the /api/show architectural 262144.
                 $Script:Discovered = @{
-                    Model = $Script:DefaultModelHint
+                    Model = $null
                     ContextTokens = 262144
                     KeepAlive = '5m'
                     BaseUrl = 'http://test.invalid:11434'
@@ -809,7 +809,7 @@ Describe 'OllamaOffload' {
             InModuleScope OllamaOffload {
                 # Prime the hint-era shape so the F5 branch fires.
                 $Script:Discovered = @{
-                    Model = $Script:DefaultModelHint
+                    Model = $null
                     ContextTokens = 262144
                     KeepAlive = '5m'
                     BaseUrl = 'http://test.invalid:11434'
@@ -880,7 +880,7 @@ Describe 'OllamaOffload' {
             }
             InModuleScope OllamaOffload {
                 $Script:Discovered = @{
-                    Model = $Script:DefaultModelHint
+                    Model = $null
                     ContextTokens = 262144
                     KeepAlive = '5m'
                     BaseUrl = 'http://test.invalid:11434'
@@ -889,7 +889,7 @@ Describe 'OllamaOffload' {
                 # A pinned host never reaches the startup-miss recovery path (the pin outranks discovery): drop the pin.
                 (Get-OllamaConfig).Remove('model'); $Script:ActiveHost = $null
             }
-            $HINT_MODEL = InModuleScope OllamaOffload { $Script:DefaultModelHint }
+            $HINT_MODEL = $null  # no model name is built in
             $schema = @{ type = 'object'; properties = @{ ok = @{ type = 'boolean' } }; required = @('ok') }
             Invoke-OllamaCall -TaskPrompt 'go' -Schema $schema | Out-Null
 

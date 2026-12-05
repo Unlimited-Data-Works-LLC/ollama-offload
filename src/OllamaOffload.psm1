@@ -83,13 +83,6 @@ class OllamaConfigError : System.Exception {
 
 # ---- Paths, module-scope cache ---------------------------------------------
 # The module and its config live side by side.
-# Used only when runtime discovery in `_DiscoverModelForHost` cannot reach ANY
-# endpoint (both /api/ps and /api/tags failed) AND neither the resolved host
-# entry nor the config's top-level `model` names one. When either the host
-# entry or the top-level config OMITS `model`, the resolvers now return $null
-# for the model field so `_InvokeOllamaCallOnce` falls through to per-host
-# discovery (the runtime-discovered value). Python parity: _DEFAULT_MODEL_HINT.
-$Script:DefaultModelHint   = 'qwen3.6:35b'
 # F5: source of the value _Discover / _DiscoverModelForHost most recently
 # returned. Values: 'env', 'ps', 'tags', 'cfg', 'hint', 'unknown'. The call
 # path forces a fresh discovery against the per-call base_url when this is
@@ -248,7 +241,7 @@ function _ResolveHostByName {
         # Preserve $null when both entry and cfg OMIT `model` so
         # `_InvokeOllamaCallOnce` falls through to per-host runtime
         # discovery (the discovered value from `_DiscoverModelForHost`).
-        # Prior shape `?? $script:DefaultModelHint` shadowed the discovered
+        # Prior shape `?? <hardcoded name>` shadowed the discovered
         # model on every -HostName call and dropped OLLAMA_OFFLOAD_MODEL
         # precedence. Python parity: _resolve_host_by_name at :246 —
         # `entry.get("model") or _CFG.get("model")` (no hint fallback).
@@ -365,12 +358,11 @@ function _Discover {
     } catch { }   # fall through — will error at /api/show below if truly unreachable
 
     if (-not $modelName) {
-        # F5: nothing chose a model. Match Python — fall back to the hardcoded
-        # hint + stamp the source so the per-call ladder can force a fresh
-        # discovery against the resolved per-call base_url. Prior shape
-        # raised OllamaUnavailable here, but that pre-empts F5's retry.
-        $modelName = $Script:DefaultModelHint
+        # F5: nothing chose a model. Match Python: no guess. Stamp the source so the per-call
+        # ladder re-discovers against the resolved per-call base_url, or raises.
         $Script:DefaultModelSource = 'hint'
+        $Script:Discovered = @{ Model = $null; ContextTokens = $fallbk; KeepAlive = '5m'; BaseUrl = $baseUrl }
+        return $Script:Discovered
     }
 
     try {
@@ -496,7 +488,7 @@ function _DiscoverModelForHost {
             return $tags.models[0].name
         }
     } catch { }
-    # Everything failed — fall back to config pin, then hardcoded hint.
+    # Everything failed: only a config pin is left.
     $cfg = Get-OllamaConfig
     $cfgPin = $cfg['model']
     if ($cfgPin) {
@@ -504,7 +496,7 @@ function _DiscoverModelForHost {
         return $cfgPin
     }
     $Script:DefaultModelSource = 'hint'
-    return $Script:DefaultModelHint
+    return $null
 }
 
 function _ProbeContextTokensForHostStrict {
@@ -878,7 +870,7 @@ function _InvokeOllamaCallOnce {
             # $Script:DefaultModelSource so the F5 retry can see 'hint'.
             $effectiveModel = _DiscoverModelForHost -BaseUrl $callBase
             # c0961a3 (ii): F3 hint-guard. cfdcff9 restored this branch but
-            # left it fail-open: _DiscoverModelForHost returns DefaultModelHint
+            # left it fail-open: _DiscoverModelForHost returns $null
             # if /api/ps AND /api/tags both fail on the secondary too. The F5
             # elif below never fires (F3 already matched), so the hint would
             # ship. Mirror the F5 raise: if source is 'hint' after this probe,
@@ -893,7 +885,7 @@ function _InvokeOllamaCallOnce {
                     throw [OllamaUnavailable]::new("Ollama unreachable at $callBase (model discovery); per-host cooldown engaged")
                 }
                 throw [OllamaUnavailable]::new(
-                    "model discovery fell back to `$Script:DefaultModelHint for host=$($callHost.Name) at $callBase. " +
+                    "model discovery found no model for host=$($callHost.Name) at $callBase. " +
                     "Set OLLAMA_OFFLOAD_MODEL, add ``model`` to the host entry, or ensure /api/ps + /api/tags " +
                     "answer with an installed model before calling.")
             }
@@ -918,7 +910,7 @@ function _InvokeOllamaCallOnce {
             # Python parity: a per-host config pin outranks discovery on the ACTIVE host too.
             # This twin skipped it here, so the same config sent a different model per language.
             $effectiveModel = _HostPin $callHost
-        } elseif ($Script:DefaultModelSource -eq 'hint') {
+        } elseif ($Script:DefaultModelSource -eq 'hint' -or -not $d.Model) {
             # F5: active-host import-time discovery fell back to the
             # hardcoded hint. Retry against the resolved base before shipping
             # a probably-wrong homelab name. Parity note: the Python twin
@@ -940,7 +932,7 @@ function _InvokeOllamaCallOnce {
                     throw [OllamaUnavailable]::new("Ollama unreachable at $callBase (model discovery); per-host cooldown engaged")
                 }
                 throw [OllamaUnavailable]::new(
-                    "model discovery fell back to `$Script:DefaultModelHint for host=$($callHost.Name) at $callBase. " +
+                    "model discovery found no model for host=$($callHost.Name) at $callBase. " +
                     "Set OLLAMA_OFFLOAD_MODEL, add ``model`` to the host entry, or ensure /api/ps + /api/tags " +
                     "answer with an installed model before calling.")
             }
@@ -1600,7 +1592,7 @@ function Get-OllamaStatus {
     if ($envModel) { $envModel = $envModel.Trim() }
     if ($envModel) { $model = $envModel; $source = 'env' }
     elseif (_HostPin $activeHost) { $model = _HostPin $activeHost; $source = 'cfg' }
-    elseif ($Script:DefaultModelSource -eq 'hint') {
+    elseif ($Script:DefaultModelSource -eq 'hint' -or -not $d.Model) {
         # Probe WITHOUT side effects: _DiscoverModelForHost writes $Script:DefaultModelSource, and
         # leaving it 'ps'/'tags' while the cache still holds the hint made the next call skip its startup-miss recovery and send the hint.
         $savedSource = $Script:DefaultModelSource
@@ -1609,7 +1601,7 @@ function Get-OllamaStatus {
     }
     else { $model = $d.Model; $source = $Script:DefaultModelSource }
     $sent = if ($model -eq $d.Model) { [int]$d.ContextTokens } else { [int](_DiscoverContextTokensForHost -Model $model -BaseUrl $d.BaseUrl) }
-    $strict = _ProbeContextTokensForHostStrict -Model $model -BaseUrl $d.BaseUrl
+    $strict = if ($model) { _ProbeContextTokensForHostStrict -Model $model -BaseUrl $d.BaseUrl } else { $null }
     return [pscustomobject]@{
         host              = $hostName
         base_url          = $d.BaseUrl
