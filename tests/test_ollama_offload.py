@@ -1337,6 +1337,21 @@ class TestImages(OllamaOffloadTestCase):
                                           base64.b64encode(b"raw-bytes").decode()])
         self.assertNotIn("images", chat["messages"][0], "images never ride on the system message")
 
+    def test_images_cap_num_ctx_so_the_vision_encoder_fits(self):
+        # Measured 2026-11-14: num_ctx 98304 + an image = HTTP 500 cudaMalloc OOM; 49152 works.
+        record = []
+        self._install({**HEALTHY, "/api/chat": _chat_response('{"ok": true}')}, record)
+        self.mod.call_ollama("describe", schema=SCHEMA)
+        full = [r for r in record if "messages" in r][-1]["options"]["num_ctx"]
+        self.assertEqual(full, 8192, "fixture context")
+        self.mod._CFG["image_context_tokens"] = 4096  # fixture context is 8192, below the 49152 default
+        self.mod.call_ollama("describe", schema=SCHEMA, images=[b"raw"])
+        img = [r for r in record if "messages" in r][-1]["options"]["num_ctx"]
+        self.assertEqual(img, 4096)
+        self.mod.call_ollama("describe", schema=SCHEMA)
+        self.assertEqual([r for r in record if "messages" in r][-1]["options"]["num_ctx"], 8192,
+                         "text calls keep the full context (and reload the model back to it)")
+
     def test_no_images_leaves_wire_body_unchanged(self):
         record = []
         self._install({**HEALTHY, "/api/chat": _chat_response('{"ok": true}')}, record)

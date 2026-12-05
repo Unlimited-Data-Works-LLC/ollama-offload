@@ -1057,6 +1057,15 @@ def _call_ollama_once(
         if (_effective_model == DEFAULT_MODEL and _call_host is _ACTIVE_HOST)
         else _discover_context_tokens(_effective_model, base_url=_call_base)
     )
+    # Vision calls: cap num_ctx so the vision encoder (mmproj, ~248 MiB) fits beside the KV cache.
+    # Measured 2026-11-14 on a GPU host (RTX 3090, qwen3.6:35b, Ollama 0.40.16): at num_ctx 98304 every
+    # image request failed HTTP 500 with a cudaMalloc OOM; at 49152 it answered in 9.3 s. The cap
+    # reloads the model once (~4-7 s); the next text call sends the full num_ctx and reloads it back.
+    # Config key `image_context_tokens` (0 = no cap).
+    if images:
+        _img_cap = int(_CFG.get("image_context_tokens", 49152) or 0)
+        if _img_cap and _effective_context_tokens > _img_cap:
+            _effective_context_tokens = _img_cap
 
     # Pre-flight the RESOLVED host's base URL, not the module-cached one.
     # A per-call override to a dead ad-hoc host would otherwise pre-flight

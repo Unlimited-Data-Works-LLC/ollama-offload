@@ -1028,6 +1028,14 @@ function _InvokeOllamaCallOnce {
         }
     }
 
+    # Parity: Python image_context_tokens. Vision calls cap num_ctx so the vision encoder (~248 MiB mmproj)
+    # fits beside the KV cache (RTX 3090, qwen3.6:35b, 2026-11-14: 98304 -> HTTP 500 cudaMalloc OOM;
+    # 49152 -> answered in 9.3 s). 0 = no cap.
+    if ($Images -and $Images.Count -gt 0) {
+        $imgCap = [int]((Get-OllamaConfig)['image_context_tokens'] ?? 49152)
+        if ($imgCap -gt 0 -and $effectiveContextTokens -gt $imgCap) { $effectiveContextTokens = $imgCap }
+    }
+
     # per-host cooldown check keyed on the RESOLVED
     # host. Reads the per-host sidecar OR the legacy GLOBAL sidecar (backward-
     # compat "all benched" signal). A sibling host in cooldown does NOT block
